@@ -1,0 +1,13 @@
+data/raw/
+data/full_spark_data/
+data/processed/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+data/inject_sandbox/
+data/inject_rca_sandbox/
+.env
+env

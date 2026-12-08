@@ -1,0 +1,114 @@
+# LogPulse runbook: detected pattern -> recommended actions.
+#
+# The recommender (recommend.py) matches each incident against these patterns.
+# The rules decide WHAT to do; the advisor (LLM) only words and tailors it.
+#
+#   types     alert types from correlate.py (rule families, silent_exit, metric spikes)
+#   text      regex over the incident's failure lines, evidence and stack traces
+#   scopes    root-cause scopes from correlate.py (host, application, executor, driver, dependency)
+#   strength  how specific the pattern is when it matches the incident's root cause (0-1)
+#
+# Expected recovery time is NOT written here: recommend.py measures it from
+# past incidents that matched the same pattern.
+
+patterns:
+  - id: memory
+    title: Executor memory exhaustion
+    types: [mem_kill, memory_pressure]
+    text: "OutOfMemoryError|exceeding memory limits|GC overhead|Java heap space|memoryOverhead"
+    strength: 0.9
+    actions:
+      - "Raise spark.yarn.executor.memoryOverhead (YARN kills the container when heap + off-heap exceed its limit), or spark.executor.memory if the trace says Java heap space."
+      - "Add partitions (repartition, spark.default.parallelism) so each task holds less data."
+      - "Persist cached RDDs with MEMORY_AND_DISK and unpersist the ones no longer used."
+
+  - id: executor_lost
+    title: Executor lost or killed
+    types: [exec_lost, container_exit, executor_crash, silent_exit]
+    text: "Lost executor|Container marked as failed|exit code 143|RECEIVED SIGNAL 15"
+    strength: 0.8
+    actions:
+      - "Check the health of the executor's node (disk, memory, NodeManager log) and exclude it if it keeps failing (spark.blacklist.enabled, Spark 2.1+; on 1.6 use YARN node labels)."
+      - "Raise spark.yarn.executor.memoryOverhead if the container was killed (exit 137/143)."
+      - "Enable spark.speculation so the lost executor's tasks are retried elsewhere sooner."
+
+  - id: node
+    title: One host is failing
+    scopes: [host]
+    strength: 0.85
+    actions:
+      - "Drain or restart the node named in the root cause; reschedule its executors on other hosts."
+      - "Exclude the node for this application (spark.blacklist.enabled / YARN node labels) until it is checked."
+      - "Check the node's disk, network and clock; the dataset notes machines that were repaired."
+
+  - id: shuffle
+    title: Shuffle fetch failing or slow
+    types: [fetch_fail, slow_shuffle_fetch, stage_fail]
+    text: "FetchFailed|Missing an output location for shuffle|RetryingBlockFetcher|Failed to fetch"
+    strength: 0.8
+    actions:
+      - "Raise spark.shuffle.io.maxRetries and spark.shuffle.io.retryWait so transient fetch errors do not fail the stage."
+      - "Use the external shuffle service (spark.shuffle.service.enabled) so map output survives a lost executor."
+      - "Check the network and the host that served the missing map output (named in the FetchFailed line)."
+
+  - id: driver_link
+    title: Executors cannot reach the driver
+    types: [driver_unreachable, conn_err]
+    text: "Failed to connect to driver|Error sending message|Heartbeat|Connection refused|has been quiet for"
+    strength: 0.75
+    actions:
+      - "Raise driver memory (spark.driver.memory): a driver in long GC pauses stops answering heartbeats."
+      - "Raise spark.network.timeout (and keep spark.executor.heartbeatInterval well below it)."
+      - "Check the driver host's network and load."
+
+  - id: straggler
+    title: Straggler tasks
+    types: [slow_tasks]
+    strength: 0.7
+    actions:
+      - "Enable spark.speculation to re-launch slow tasks."
+      - "Salt or pre-aggregate skewed keys; repartition before wide operations."
+
+  - id: broadcast
+    title: Slow broadcast reads
+    types: [slow_broadcast]
+    strength: 0.65
+    actions:
+      - "Make the broadcast smaller, or lower spark.sql.autoBroadcastJoinThreshold so large tables are not broadcast."
+      - "Raise spark.sql.broadcastTimeout if the broadcast is legitimately large."
+
+  - id: python_worker
+    title: Python workers slow or dying
+    types: [slow_python]
+    text: "PythonWorkerFactory|Python worker|PythonRunner"
+    strength: 0.6
+    actions:
+      - "Raise spark.yarn.executor.memoryOverhead (or spark.executor.pyspark.memory on Spark 2.4+): Python workers live outside the JVM heap."
+      - "Move per-row Python UDF work into built-in functions or vectorised (pandas) UDFs."
+
+  - id: hdfs
+    title: HDFS input errors
+    scopes: [dependency]
+    text: "HadoopRDD|DFSClient|BlockMissingException|Could not obtain block|DataNode"
+    strength: 0.85
+    actions:
+      - "Check DataNode health and block replication for the input path (hdfs fsck)."
+      - "Retry the job once the missing blocks are re-replicated."
+
+  - id: app_code
+    title: Application exited with an error
+    types: [app_failed]
+    scopes: [driver]
+    text: "User application exited with status|Final app status: FAILED"
+    strength: 0.6
+    actions:
+      - "Read the driver's stderr for the user exception: no executor or host problem came before the exit."
+      - "Fix and resubmit; YARN's automatic retry runs the same code and usually fails the same way."
+
+  - id: errors
+    title: Unusual errors (no known pattern)
+    types: [error_spike, exception_spike, rare_template_spike, task_fail, rare_sequence, unusual_mix]
+    strength: 0.5
+    actions:
+      - "Read the evidence lines: this error is not in the runbook yet."
+      - "If it repeats, add its pattern to runbook.yaml with the fix that worked."

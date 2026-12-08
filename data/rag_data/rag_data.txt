@@ -1,0 +1,400 @@
+################################################################################
+SPARK LOG ERROR RAG KNOWLEDGE BASE  (Bosch_Analysis project)
+################################################################################
+Format: independent chunks separated by "### CHUNK <id> | <title>".
+Each chunk is self-contained (repeats key terms) so it can be retrieved alone.
+Labels used inside chunks:
+  EVIDENCE       = taken directly from the scanned logs / count tables
+  INTERPRETATION = reasoning or Spark/YARN domain knowledge, NOT proven by the logs
+  ACTION         = recommended next step or fix
+
+### CHUNK 00 | HOW THE AGENT SHOULD USE THIS KNOWLEDGE BASE
+Keywords: instructions, answering rules, confidence, citation, caveats
+1. All counts are MATCHING LOG LINES, not incidents. One exception produces many lines
+   (stack frames, retries, one line per executor). Say "lines" or "occurrences", never "failures".
+2. A WARN or ERROR line alone is not proof the application failed. Check the
+   ApplicationMaster final status (see CHUNK 12) before calling an app failed.
+3. Always cite evidence as: application id + container log + line number
+   (format: application_X/container_X_NN_NNNNNN.log:LINE).
+4. Separate EVIDENCE from INTERPRETATION in answers and state confidence (high/medium/low).
+5. Root cause must be assigned only after correlating timestamps and neighbouring lines in
+   the SAME application. Cross-application similarity is a hint, not proof.
+6. Only 12 categories exist and only up to 3 source locations are stored per signature, so
+   the knowledge base is a SAMPLE of the corpus. If asked about an app/signature not listed here,
+   say it is not covered and propose the ripgrep command to look it up (CHUNK 24).
+7. Prefer the ordered playbook in CHUNK 20 when the user pastes a new error.
+
+### CHUNK 01 | PROJECT AND ENVIRONMENT PROFILE
+Keywords: environment, cluster, YARN, Mesos hostnames, PySpark, Spark version, applications
+EVIDENCE
+- Corpus: local folder C:\...\Bosch_Analysis containing folders application_<clusterTs>_<seq>
+  each with container_*.log files (YARN container logs). Scanned with ripgrep (rg.exe).
+- Log timestamps span roughly Sep 2015 to Jul 2017 (format yy/MM/dd HH:mm:ss).
+- Logs contain ApplicationMaster, YarnAllocator, YarnSchedulerBackend, DAGScheduler,
+  TaskSetManager, HeartbeatReceiver => Spark running on YARN.
+- Hostnames are mesos-master-1/2/3 and mesos-slave-05..27 (naming only; the logs show YARN containers).
+- Jobs are PySpark (PythonException, PythonRunner, anaconda2 python path, Python 2 style
+  message "global name 'self' is not defined"). A recurring script is pnmf4.py (reduceByKey at pnmf4.py:371).
+- Application id prefixes (cluster start timestamps) seen: 1440487435730, 1448006111297,
+  1460011102909, 1472621869829, 1474351042505, 1485248649253 (the largest group, apps 0001..0187).
+- container naming: container_<cluster>_<app>_<attempt>_<containerNo>. Container _000001 is the
+  ApplicationMaster/driver container in YARN cluster mode. "_01_" = first AM attempt, "_02_" = retry attempt.
+INTERPRETATION
+- Spark is 1.6/2.0-era (log class names like executor.CoarseGrainedExecutorBackend, RetryingBlockFetcher,
+  spark.yarn.executor.memoryOverhead suggestion). Config names below are for that era.
+
+### CHUNK 02 | CATEGORY OVERVIEW (counts of matching lines)
+Keywords: category counts, distribution, top errors, summary table, statistics
+EVIDENCE (category | matching lines | distinct normalized signatures)
+ 1 generic_error                      | 15176 | 1328
+ 2 network_or_rpc_failure             |  8590 |  426
+ 3 shuffle_fetch_failure              |  7867 |  736
+ 4 executor_or_driver_disconnect      |  6346 | 3357
+ 5 memory_pressure_or_oom             |  4662 | 4065
+ 6 resource_or_container_launch       |  2714 | 1421
+ 7 task_or_stage_failure              |  1173 | 1164
+ 8 timeout_or_heartbeat               |  1045 |   25
+ 9 warning                            |   715 |  151
+10 permission_or_authentication       |   510 |    2
+11 data_schema_or_input               |    50 |   28
+12 serialization_or_data_format       |    21 |    4
+Total classified lines about 49,000 across 12 categories.
+Note: the CSV column source_files=1 refers to the single knowledge-base file, NOT the number of log files.
+INTERPRETATION
+- Generic_error is largest only because it is a catch-all plus stack-frame lines.
+- Low distinct-signature ratio (timeout 1045/25, permission 510/2) = few repeated root problems.
+- High ratio (memory 4662/4065, executor disconnect 6346/3357) = signatures differ only by
+  numbers/host/port/IDs, so normalization is incomplete; true unique problems are far fewer.
+
+### CHUNK 03 | COUNTING CAVEATS AND DUPLICATION
+Keywords: line count vs incident, stack trace inflation, double counting, normalization
+EVIDENCE
+- Equal counts reveal the same exception counted per stack frame:
+  475 = SerializedExceptionPBImpl.instantiateException = deSerialize = "Unauthorized request to start container" (one exception, many lines).
+  493 = RpcTimeout.createRpcTimeoutException = addMessageIfTimeout (two variants) = ShuffleBlockFetcherIterator.next.
+  379 = RpcTimeout.awaitResult (two line numbers) = "Futures timed out after [120 seconds]".
+  341 = ShuffleBlockFetcherIterator.sendRequest = fetchUpToMaxBytes.
+- YARN memory kill messages appear twice per event (YarnAllocator + YarnSchedulerBackend$YarnSchedulerEndpoint) with equal counts (41/41, 34/34, 32/32...).
+ACTION
+- When reporting, divide frame-level counts by frames per exception, or count only the "Caused by"/message line.
+- Approximate underlying exception events: about 475 unauthorized-container events, about 490 RPC timeout exceptions, about 500-600 connection-refused chains.
+
+### CHUNK 04 | ISSUE: Executor says "Driver disassociated! Shutting down" (2911 lines)
+Keywords: Driver disassociated, CoarseGrainedExecutorBackend, executor shutdown, driver exit
+EVIDENCE
+- Signature: ERROR executor.CoarseGrainedExecutorBackend: Driver <IP>:<port> disassociated! Shutting down. Seen 2911 times (category generic_error).
+- Examples: driver 10.10.18.32:65488 (log date 15/09/01, app 1440487435730_0039); driver 10.10.34.34:43670 (16/04/07, app 1448006111297_0137).
+- Sources: application_1440487435730_0039 container_..._000015.log:486, _000043.log:478, _000071.log:478 (many executors log the same event at about the same line).
+INTERPRETATION
+- This is the EXECUTOR-side symptom that the driver connection was lost. It is logged by every executor when the driver/AM finishes, is killed, or crashes. Large counts reflect many executors, not many failures.
+- If the app's final status is SUCCEEDED, treat as normal shutdown noise. If FAILED, look at the driver/AM log (container _000001) for the real cause.
+ACTION
+- Open container_<...>_000001.log for the same application and read the lines before the driver exit.
+
+### CHUNK 05 | ISSUE: "An unknown (mesos-master-1:port) driver disconnected" (2303 lines)
+Keywords: unknown driver disconnected, WARN CoarseGrainedExecutorBackend, executor_or_driver_disconnect
+EVIDENCE
+- Signature: WARN executor.CoarseGrainedExecutorBackend: An unknown (<host>:<port>) driver disconnected. 
+- By host: mesos-master-1 2303 (e.g. app 1472621869829_0081, 16/09/09), mesos-slave-15 112, mesos-slave-24 56, mesos-slave-08 50, mesos-slave-07 38, mesos-slave-20 37, mesos-slave-06 33, mesos-slave-27 33, mesos-slave-05 28, mesos-slave-14 26.
+- Seen at very low line numbers (22-47) of short executor logs = occurs at end of a short-lived executor.
+INTERPRETATION
+- The host in parentheses is where the DRIVER ran. Driver on mesos-master-1 for the 1472621869829_0081 run; driver on slave hosts for other runs.
+- Companion of CHUNK 04: the WARN version of the same driver-gone event.
+
+### CHUNK 06 | ISSUE: RECEIVED SIGNAL 15: SIGTERM (526 lines)
+Keywords: SIGTERM, signal 15, executor killed, exit code 143
+EVIDENCE
+- ERROR executor.CoarseGrainedExecutorBackend: RECEIVED SIGNAL 15: SIGTERM, 526 lines.
+- Sources: application_1448006111297_0137 container _000026.log:40 and _000057.log:24; application_1460011102909_0176 container _000009.log:1030. Dates 16/04/07 and 16/07/26.
+- Container exit code 143 (11 lines, app 1485248649253_0068 container _01_000001.log:6061-6067) = 128+15 = killed by SIGTERM.
+INTERPRETATION
+- SIGTERM means something outside the JVM asked it to stop: YARN killing a container (memory limit, preemption, app end/kill), or the NodeManager cleaning up. Not an application bug in itself.
+ACTION
+- Check NodeManager/ResourceManager diagnostics for the same container id; see CHUNK 13 (vmem kills).
+
+### CHUNK 07 | ISSUE: Failed to connect / Connection refused to a peer executor (network_or_rpc_failure)
+Keywords: java.io.IOException Failed to connect, ConnectException Connection refused, executor lost, peer
+EVIDENCE
+- "java.io.IOException: Failed to connect to <host>/<ip>:<port>" and paired "Caused by: java.net.ConnectException: Connection refused: <host>/<ip>:<port>".
+- Peers and counts (Failed to connect | Connection refused):
+  mesos-slave-08 10.10.34.18:41644      551 | 586   app 1474351042505_2578 container_..._02_000007.log:40171..40283 (log date 17/02/02)
+  mesos-master-2 10.10.34.12:36003      407 | 433   app 1485248649253_0034 container_..._02_000018.log:217..281
+  mesos-slave-13 10.10.34.23:40185        - | 345   app 1485248649253_0002 container_..._01_000002.log:76771..76860
+  mesos-slave-07 10.10.34.17:44574      315 | 329   app 1485248649253_0035 container_..._01_000019.log:226..317
+- Also: Connection reset by peer 674 lines (app 1485248649253_0002 container _01_000010.log:33231-33267); Ignoring response for RPC ... mesos-master-3 10.10.34.13:46011 ... not outstanding (42, app 0002).
+INTERPRETATION
+- "Connection refused" to a specific host:port repeated hundreds of times means the process that owned that port (an executor's block-transfer server) no longer exists. The requesting executor keeps retrying fetches from a dead executor. Root cause is usually WHY THAT EXECUTOR DIED (see CHUNK 13 for YARN memory kills; CHUNK 11 for heartbeat removal), not the network.
+- "Connection reset by peer" = the remote side closed an existing connection (executor killed mid-transfer or node under pressure).
+- "Ignoring response for RPC ... since it is not outstanding" = a late reply after the request already timed out.
+ACTION
+- For each refused host:port find which executor/container used it and when it exited (search for that container id / "Lost executor" on the driver).
+
+### CHUNK 08 | ISSUE: Shuffle fetch retry chain (shuffle_fetch_failure)
+Keywords: RetryingBlockFetcher, OneForOneBlockFetcher, FetchFailed, shuffle fetch, retries, ShuffleBlockFetcherIterator
+EVIDENCE
+- ERROR shuffle.RetryingBlockFetcher: Exception while beginning fetch of 1 outstanding blocks (after 1/2/3 retries): 619 / 607 / 599 lines, app 1474351042505_2578 container _02_000007.log:40518, 40752, 40986. Timestamps 01:01:15, 01:01:20, 01:01:26 => about 5 s between retries.
+- Same pattern for "2 outstanding blocks": 264/251/249 lines, app 1485248649253_0059 container _02_000003.log:1211..1617 (17/03/30 00:18:21/26/31).
+- ERROR shuffle.OneForOneBlockFetcher: Failed while starting block fetches, 396 lines (app 1485248649253_0002 container _01_000010.log:33248..).
+- Stack frames ShuffleBlockFetcherIterator.next/sendRequest/fetchUpToMaxBytes appear 493/341/341 times.
+INTERPRETATION
+- Spark retries a failed block fetch spark.shuffle.io.maxRetries (default 3) times every spark.shuffle.io.retryWait (default 5 s). After the last retry the task fails with FetchFailedException, the DAGScheduler resubmits the map stage (CHUNK 16) and may eventually abort the job.
+- The retry chain is the CONSEQUENCE of Connection refused / reset / timeout in CHUNK 07 and CHUNK 09.
+ACTION
+- Find the first error preceding the first "after 1 retries" line to see why the remote executor was unreachable.
+
+### CHUNK 09 | ISSUE: 120 second RPC timeouts and idle connections (timeout_or_heartbeat)
+Keywords: TimeoutException Futures timed out 120 seconds, RpcTimeout, spark.network.timeout, spark.rpc.askTimeout, TransportChannelHandler quiet
+EVIDENCE
+- "Caused by: java.util.concurrent.TimeoutException: Futures timed out after [120 seconds]" 379 lines (app 1474351042505_2578 container _02_000007.log:40144, 82738, 82785).
+- "TimeoutException: Cannot receive any reply in 120 seconds" 114 lines (apps 1460011102909_0176, 1485248649253_0068).
+- ERROR server.TransportChannelHandler: Connection to mesos-master-1/10.10.34.11:34641 has been quiet for 120000 ms while there are outstanding requests. Assuming connection is dead; please adjust spark.network.timeout ... 84 lines (app 1485248649253_0126, 17/07/27) plus 14 lines for /10.10.34.11:51096 (17/06/08).
+- Hadoop SocketIOWithTimeout.connect frames 60 lines (app 1485248649253_0184 container _01_000009.log:1038..).
+- WARN executor.Executor: Issue communicating with driver in heartbeater, 28 lines (apps 1474351042505_2578, 1485248649253_0002).
+INTERPRETATION
+- 120 s is the Spark default spark.network.timeout (and the default for many RPC timeouts). The target host 10.10.34.11 is mesos-master-1, which hosted the driver in these runs => executors could not reach a busy/unresponsive driver, which can mean driver GC pauses, driver overload (large task sizes, CHUNK 15), or network congestion.
+ACTION
+- Check driver GC logs/CPU at the timestamps. Raising spark.network.timeout (e.g. 300s-600s) only hides the symptom unless the driver stall is fixed.
+
+### CHUNK 10 | ISSUE: HeartbeatReceiver removing executors (no recent heartbeats)
+Keywords: HeartbeatReceiver, no recent heartbeats, exceeds timeout 120000 ms, executor removed, spark.executor.heartbeatInterval
+EVIDENCE
+- WARN HeartbeatReceiver: Removing executor N with no recent heartbeats: X ms exceeds timeout 120000 ms.
+  Executor 4: 10 lines (126-173 s silent), executor 3: 10, executor 1: 9, executor 2: 7.
+- Apps: 1485248649253_0068, 0070, 0071 (dates 17/04/13 about 23:20-00:27 and 17/04/20 about 14:25-14:29). Example line: app 0068 container _01_000001.log:7283.
+- Executors removed within the same minute window (1,2,3,4 at 14:25:30..14:29:30) in several apps.
+INTERPRETATION
+- All executors of an app silent at once suggests a common cause: node/network issue, driver unable to process heartbeats, or long stop-the-world GC. Python UDF-heavy PySpark jobs can starve JVM threads.
+- Executor loss then triggers shuffle file loss and stage resubmission (CHUNK 16).
+ACTION
+- Compare with heartbeat settings: spark.executor.heartbeatInterval (default 10s) must stay far below spark.network.timeout.
+
+### CHUNK 11 | ISSUE: Missing shuffle files (FileNotFoundException on shuffle_*.data/index)
+Keywords: FileNotFoundException shuffle data index, blockmgr, appcache, missing shuffle output, data_schema_or_input misclassification
+EVIDENCE
+- Category data_schema_or_input (50 lines) is dominated by FileNotFoundException of /opt/hdfs/nodemanager/usercache/curi/appcache/application_X/blockmgr-<uuid>/<NN>/shuffle_<shuffleId>_<mapId>_0.data|.index (No such file or directory).
+- Apps: 1485248649253_0059 (shuffle_3_2_0.data, shuffle_3_45_0.index; container _02_000002.log:5253, _02_000013.log:5635/5734), 0060 (shuffle_3_56_0.index; container _01_000022.log:3230), 0068 (shuffle_0_2_0.index, container _01_000003.log:1220), 0076 (shuffle_0_0_0/0_1_0 data+index, containers _01_000006, _02_000002, _02_000006), 1448006111297_0137 (container _01_000008.log:75).
+INTERPRETATION
+- These are NOT bad input data or schema errors. They are shuffle map outputs that vanished: the executor/container that wrote them was killed, or YARN NodeManager deleted the application appcache directory (e.g. after an AM attempt ended, so attempt _02_ tried to read attempt _01_ files), or the local disk was cleaned.
+- Typical downstream result: FetchFailed -> map stage resubmitted (CHUNK 16).
+ACTION
+- Treat as an executor-loss symptom; look for the preceding container kill / heartbeat removal. Consider enabling the external shuffle service and avoiding NodeManager local-dir cleanup during the job.
+
+### CHUNK 12 | ISSUE: Application/AM exit codes and final status
+Keywords: exit code 1, exit code 11, exit code 52, exit code 143, Final app status FAILED, Max number of executor failures, ApplicationMaster
+EVIDENCE
+- "Container exited with a non-zero exit code 1": 138 lines (app 1485248649253_0068 container _02_000001.log:6781, 6796, 8069).
+- "Final app status: FAILED, exitCode: 1, (reason: User application exited with status 1)": 91 lines (apps 0007, 0008 ..., 1460011102909_0176 container _01_000001.log:58666). Matching "Unregistering ApplicationMaster with FAILED": 50 lines (apps 0007, 0008, 0010).
+- "Container exited with a non-zero exit code 52": 25 lines (app 1485248649253_0076 container _01_000001.log:4868, 4884, 4899).
+- exit code 143: 11 lines (app 0068 container _01_000001.log:6061-6067).
+- "Final app status: FAILED, exitCode: 11, (reason: Max number of executor failures (4) reached)": 2 lines (app 0076, 17/05/08 11:29 and 13:05). "(32) reached": 2 lines (apps 0171 and 0174, 17/06/10 and 17/07/27).
+INTERPRETATION (Spark/YARN conventions)
+- exit 1 + "User application exited with status 1" = the user PySpark program raised an exception; the real cause is the Python traceback earlier in the driver log (see CHUNK 17).
+- exit 11 = ApplicationMaster gave up after too many executor failures (the limit is 2 x number of executors or spark.yarn.max.executor.failures; 4 and 32 are consistent with 2 and 16 executors).
+- exit 52 = Spark's code for an executor OutOfMemoryError (SparkExitCode.OOM). Seen in the same app (0076) that also has missing shuffle files and exit 11 => likely a memory-driven failure cascade (INTERPRETATION, medium confidence).
+- exit 143 = SIGTERM (see CHUNK 06).
+
+### CHUNK 13 | ISSUE: YARN kills container for exceeding (virtual) memory limits
+Keywords: Container killed by YARN for exceeding memory limits, virtual memory, 46.2 GB, spark.yarn.executor.memoryOverhead, vmem-pmem-ratio, memory_pressure_or_oom
+EVIDENCE
+- WARN YarnAllocator (and duplicate WARN YarnSchedulerBackend$YarnSchedulerEndpoint): "Container killed by YARN for exceeding memory limits. X GB of 46.2 GB virtual memory used. Consider boosting spark.yarn.executor.memoryOverhead."
+- X values and counts (YarnAllocator line): 46.4 GB (41), 46.5 GB (34), 57.3 GB (32), 57.4 GB (30), 54.6 GB (15). Each also duplicated by SchedulerEndpoint.
+- Apps 1485248649253_0034, 0035, 0036 (dates 17/03/23 - 17/03/28), e.g. app 0034 container _02_000001.log:12878, app 0035 container _02_000001.log:15505, app 0036 container _02_000001.log:12750.
+- The same apps (0034, 0035) also show the largest Connection refused counts (mesos-master-2 and mesos-slave-07).
+INTERPRETATION
+- The limit is VIRTUAL memory (46.2 GB), not heap. 46.2 GB = about 22 GB container x yarn.nodemanager.vmem-pmem-ratio 2.1 (INTERPRETATION). PySpark/anaconda and JVM reserve large virtual address space, so vmem kills occur even when physical RSS is fine.
+- The message suggests memoryOverhead, but for a VIRTUAL kill the usual fixes are NodeManager-side.
+- Chain: container killed -> executor gone -> peers get Connection refused -> RetryingBlockFetcher retries -> stage resubmit.
+ACTION
+- Cluster side: yarn.nodemanager.vmem-check-enabled=false or raise yarn.nodemanager.vmem-pmem-ratio (e.g. 4-5).
+- App side: raise spark.yarn.executor.memoryOverhead (e.g. 2048-4096 MB) especially with PySpark, reduce spark.executor.cores/executor memory per container, and reduce partition size.
+
+### CHUNK 14 | ISSUE: ApplicationMaster cannot connect to driver (982 lines)
+Keywords: ERROR ApplicationMaster Failed to connect to driver, retrying, driver unreachable, 10.10.34.11
+EVIDENCE
+- ERROR ApplicationMaster: Failed to connect to driver at 10.10.34.11:49939, retrying ... 982 lines, app 1485248649253_0051 container _01_000001.log:10, 100, 101 (17/03/29 10:08:39).
+- 10.10.34.11 = mesos-master-1.
+INTERPRETATION
+- Typical of YARN client mode or a driver process that exited/was firewalled before the AM could register. The AM retries rapidly and then fails. Check that the driver host/port is reachable from NodeManagers and that the driver was not killed (e.g. user pressed Ctrl-C, SSH session closed).
+
+### CHUNK 15 | ISSUE: Task size very large (closure/serialization warnings)
+Keywords: Stage contains a task of very large size, maximum recommended task size 100 KB, broadcast, serialized closure
+EVIDENCE (warning category, 715 lines total)
+- Stage 1: 69 lines (1181 KB, apps 0027, 0029, 2016-17 dates); Stage 2: 64 (1436 KB to 14412 KB, apps 0039, 0041); Stage 4: 29 (64340-80425 KB, app 0059/0060); Stage 6: 16 (64340 KB); Stage 9: 16 (1181-88490 KB, apps 0030, 0059); Stage 3: 15 (1181-14412 KB, apps 0030, 0047); Stage 11: 11 (1181-80425 KB).
+- Largest observed: 88490 KB (about 86 MB per task).
+INTERPRETATION
+- Large data is captured in the task closure and shipped to every task. This inflates driver memory/CPU, causes the 120 s RPC timeouts of CHUNK 09 and slow stage start. Apps 0059/0060 also appear in the shuffle-file loss chunk (CHUNK 11), so task size and executor loss may be linked (low confidence).
+ACTION
+- Use sc.broadcast() for large lookup data/model matrices, avoid referencing big Python objects inside lambdas, and use parallelize with explicit smaller slices.
+
+### CHUNK 16 | ISSUE: Task/stage failures and stage resubmission
+Keywords: DAGScheduler Resubmitting ShuffleMapStage, TaskSetManager Task failed 4 times aborting job, pnmf4.py reduceByKey, FetchFailed
+EVIDENCE (task_or_stage_failure, 1173 lines, nearly all signatures unique)
+- INFO DAGScheduler: Resubmitting ShuffleMapStage 4 (reduceByKey at pnmf4.py:371) because some of its tasks had failed: 0 (3 lines; apps 0073, 0076) and ": 1" (2 lines); ShuffleMapStage 2 same line with ": 1" and ": 2" (apps 0068, 0072; 17/04/13-17/04/25).
+- ERROR TaskSetManager: Task 14 in stage 1.0 failed 4 times; aborting job (2 lines; apps 0029, 0035). Task 25 in stage 1.0 failed 4 times (apps 0037, 0038).
+- INFO TaskSetManager: Lost task 4.0 / 34.0 in stage 1.0 ... PythonException (Traceback ...) (apps 0029).
+- Java IOException: Cannot run program "/home/curi/anaconda2/bin/python": error=2 (app 1460011102909_0176 container _01_000001.log:1092, 1137, 16/07/26).
+INTERPRETATION
+- "failed 4 times; aborting job" = spark.task.maxFailures (default 4) exceeded; look at the last exception for each task.
+- Resubmissions of ShuffleMapStage in pnmf4.py:371 coincide with lost executors/missing shuffle files (apps 0068, 0072, 0073, 0076) => reduceByKey stage in pnmf4.py is where shuffle data gets lost.
+ACTION
+- Reduce shuffle volume for reduceByKey (map-side combine, fewer/larger partitions), fix memory (CHUNK 13), then re-run.
+
+### CHUNK 17 | ISSUE: Python/user-code errors in PySpark tasks
+Keywords: PythonException Traceback, NameError global name self, TypeError NoneType float, python path not found, user application exited with status 1
+EVIDENCE
+- org.apache.spark.api.python.PythonException: Traceback (most recent call last): 313 lines (app 1474351042505_2578 container _02_000007.log:41035, 41195, 41478).
+- NameError: global name 'self' is not defined: 321 lines (app 1485248649253_0027 container _01_000001.log:1217, 1247, 1262). Python 2 wording.
+- TypeError: unsupported operand type(s) for -: 'NoneType' and 'float' 11; 'NoneType' and 'NoneType' 4; 'float' and 'NoneType' 4; for *: 'NoneType' and 'float' 2 (21 lines total, category serialization_or_data_format; apps 1474351042505_2578, 1485248649253_0002).
+- Cannot run program "/home/curi/anaconda2/bin/python": error=2 (app 1460011102909_0176, slave-24 and master-2, 16/07/26).
+INTERPRETATION
+- NameError 'self': code uses self inside a function/lambda shipped to executors where it is not defined (class method closure). It is a code bug, not infrastructure. Pickling self can also trigger serialization problems and the large task size warning of CHUNK 15.
+- TypeError with NoneType: missing values (None) reached arithmetic; add None filtering/defaults in the RDD/DataFrame transformation.
+- Python path missing: PYSPARK_PYTHON / spark.pyspark.python points to a path that does not exist on every node. Install the same Python/anaconda on all nodes or ship an environment via --archives/--py-files.
+- The category name serialization_or_data_format is misleading for these: they are data-quality (None values) errors.
+
+### CHUNK 18 | ISSUE: Permission / authentication
+Keywords: Unauthorized request to start container, YarnException, SerializedExceptionPBImpl, Permission denied spark.log, log4j
+EVIDENCE
+- "Caused by: org.apache.hadoop.yarn.exceptions.YarnException: Unauthorized request to start container." 475 lines (apps 1485248649253_0006 container _01_000001.log:514/535/521-543, and 0015 container _02_000001.log:223/230/231). Stack frames SerializedExceptionPBImpl.instantiateException and deSerialize = 475 each (same events).
+- java.io.FileNotFoundException: /opt/hdfs/spark.log (Permission denied) 35 lines (apps 0006, 0008, 0014 at line 2, i.e. at JVM start).
+- java.io.FileNotFoundException: /home/hadoop/spark.log (No such file or directory) 3 lines (apps 0001, 0003, 0004).
+INTERPRETATION
+- Unauthorized request to start container: NodeManager rejected the AM's start request. Frequent causes: expired/invalid container token, token issued for a different NodeManager, clock skew between ResourceManager and NodeManagers, or the AM using a stale NM after a restart. The log truncates the reason; read the following text.
+- spark.log FileNotFound lines at log line 2 come from a log4j FileAppender configured with a path the user cannot write: harmless to job result but file logging is lost. Not an authentication failure of Spark itself.
+ACTION
+- Verify NTP time sync on all nodes; check NM logs for "token" messages; fix log4j.properties path.
+
+### CHUNK 19 | ISSUE: Container launch and other launch failures
+Keywords: Exception while starting container, ContainerLauncher, SparkException, resource_or_container_launch, Max number of executor failures
+EVIDENCE
+- Exception in thread "ContainerLauncher-3" ... SparkException: Exception while starting container container_1485248649253_0187_02_000005 on host mesos-slave-09, 1 line (app 0187 container _02_000001.log:168).
+- resource_or_container_launch category is 2714 lines, dominated by 982 "Failed to connect to driver" (CHUNK 14), 138 exit code 1, 91 final status exit code 1, 50 Unregistering FAILED, 25 exit 52, 11 exit 143.
+INTERPRETATION
+- Only a minority of this category are real launch failures. For a launch failure on a host, check NodeManager health, local-dir disk space and the unauthorized-container issue (CHUNK 18).
+
+### CHUNK 20 | TRIAGE PLAYBOOK (ordered)
+Keywords: troubleshooting steps, root cause analysis, how to debug, workflow, decision tree
+1. Identify the application: get application_<cluster>_<seq>. Read driver/AM log container_..._000001.log (both _01_ and _02_ attempts).
+2. Find final status: search "Final app status" and "exitCode". SUCCEEDED => most errors were noise. exit 1 => user code (CHUNK 17). exit 11 => too many executor failures (CHUNK 12). exit 52/143 => OOM/kill (CHUNK 13).
+3. Find the FIRST error (earliest timestamp) in the app, not the most frequent. Most lines are cascades: kill -> connection refused -> shuffle retries -> FetchFailed -> resubmit.
+4. Executors dying? search "Container killed by YARN", "SIGTERM", "no recent heartbeats", "Lost executor". If found => memory (CHUNK 13) or heartbeat (CHUNK 10).
+5. Connection refused / reset to host:port? identify which executor owned it, then step 4 (CHUNK 07).
+6. Missing shuffle_*.data/index files? executor/NM cleanup => CHUNK 11, then step 4.
+7. 120 s timeouts toward the driver? check driver GC/overload and task size (CHUNK 09, 15).
+8. PythonException? read the traceback below it (CHUNK 17).
+9. Only warnings (task size, spark.log)? fix as optimization, not outage (CHUNK 15, 18).
+10. Report: category, evidence lines (file:line), cause chain, confidence, ACTION.
+
+### CHUNK 21 | CAUSAL CHAINS OBSERVED / HYPOTHESISED
+Keywords: cascade, correlation, root cause chain, memory kill leads to shuffle fetch failure
+INTERPRETATION (medium confidence unless noted)
+A. Memory chain: YARN vmem kill (apps 0034/0035/0036) -> executor gone -> Connection refused (mesos-master-2 10.10.34.12:36003 in 0034; mesos-slave-07 10.10.34.17:44574 in 0035) -> RetryingBlockFetcher retries -> FetchFailed -> stage retry -> exit 11 or job fail. Evidence for each link exists in the logs; the causal order is inferred from co-occurrence in the same apps and dates.
+B. Heartbeat chain: all executors silent >120 s (apps 0068/0070/0071) -> removed -> shuffle files lost (0068 shuffle_0_2_0.index) -> ShuffleMapStage 2 resubmitted (pnmf4.py:371) -> container exit 143/1.
+C. OOM chain: exit 52 + missing shuffle data + exit 11 in app 0076.
+D. Driver-load chain: huge task sizes (up to 88 MB) + 120 s RPC timeouts to mesos-master-1 (0126) => driver overload (low confidence; different apps).
+E. Benign shutdown: Driver disassociated / unknown driver disconnected / SIGTERM at job end (high volume, usually no action).
+F. Pure code bugs: NameError 'self' (app 0027), None arithmetic TypeErrors, wrong Python path (app 1460011102909_0176).
+
+### CHUNK 22 | APPLICATION INDEX (what each app shows)
+Keywords: per application summary, app ids, which app has which error, lookup
+EVIDENCE (application_1485248649253_ prefix unless stated)
+ 0002: Connection refused slave-13 (345), Connection reset by peer (674), OneForOneBlockFetcher fails (396), heartbeater issue, TypeError NoneType, Ignoring response RPC from master-3
+ 0006: Unauthorized request to start container (475), /opt/hdfs/spark.log permission denied
+ 0007/0008/0010: AM final status FAILED exit 1 (user application), driver disconnected warnings (slave-20, slave-05, slave-14, slave-27)
+ 0015: Unauthorized request to start container
+ 0027: NameError 'self' (321), task size warning stage 1 (1181 KB), PythonRunner kill warnings
+ 0029: Lost task ... PythonException; Task 14 failed 4 times; aborting job
+ 0030/0047: task size warnings (stage 3, 9, 11)
+ 0034/0035/0036: YARN vmem kills 46-57 GB of 46.2 GB; Connection refused master-2 / slave-07; Task failed 4 times (0035)
+ 0037/0038: Task 25 in stage 1.0 failed 4 times
+ 0039/0041: task size warning (14412 KB)
+ 0051: Failed to connect to driver at 10.10.34.11:49939 (982)
+ 0059/0060: shuffle fetch retries (2 blocks), missing shuffle files, task size 64-88 MB
+ 0068/0070/0071/0072: heartbeat removals, ShuffleMapStage resubmits, exit codes 1/143, Cannot receive reply 120s
+ 0073: ShuffleMapStage 4 resubmit
+ 0076: exit 52, exit 11 (4 failures), missing shuffle data/index, resubmits
+ 0126: TransportChannelHandler quiet 120000 ms to mesos-master-1 (98)
+ 0171/0174: exit 11 (32 executor failures)
+ 0184: SocketIOWithTimeout.connect timeouts
+ 0187: ContainerLauncher exception on mesos-slave-09
+ Other prefixes:
+ 1440487435730_0039: Driver disassociated (15/09/01, driver 10.10.18.32)
+ 1448006111297_0137: driver disconnected warnings, SIGTERM, shuffle index missing (16/04/07)
+ 1460011102909_0176: python path error, SIGTERM, Cannot receive reply 120s, FAILED exit 1 (16/07/26)
+ 1472621869829_0081: 2303 unknown driver disconnected (16/09/09)
+ 1474351042505_2578: slave-08 connection refused (551/586), shuffle retries (619), 120 s future timeouts (379), PythonException (313) (17/02/02)
+
+### CHUNK 23 | HOST AND IP MAP
+Keywords: host, IP address, mesos-master, mesos-slave, node mapping
+EVIDENCE
+ mesos-master-1 = 10.10.34.11 (driver/AM host in several runs)
+ mesos-master-2 = 10.10.34.12
+ mesos-master-3 = 10.10.34.13
+ mesos-slave-N = 10.10.34.(10+N) in all observed cases: slave-07 .17, slave-08 .18, slave-13 .23, slave-24 .34
+ Driver 10.10.34.34:43670 = mesos-slave-24 (app 1448006111297_0137)
+ Older run uses another subnet (10.10.18.32, app 1440487435730_0039).
+INTERPRETATION
+- The IP rule (N+10) is inferred from four data points; verify before relying on it for other slaves.
+- Masters appear as peers in Connection refused events (master-2) and as the driver host (master-1), so they also run executors/containers.
+
+### CHUNK 24 | HOW THE PIPELINE WORKS AND ITS LIMITATIONS
+Keywords: ripgrep, python script, classification rules, category_counts.csv, limitations, misclassification, improvements
+EVIDENCE (from the analysis script)
+- ripgrep (rg.exe, Windows) searches *.log with a broad regex (WARN|ERROR|FATAL|Exception|failed|failure|disconnect|timeout|shuffle|heartbeat ...). Python then applies ORDERED regex rules: first matching category wins; up to 8 example lines per category; outputs category_counts.csv and spark_error_knowledge.txt.
+- The scanned knowledge base differs from the script rule list: the knowledge base has generic_error, network_or_rpc_failure, shuffle_fetch_failure, resource_or_container_launch, data_schema_or_input; the script defines shuffle_fetch, network_or_rpc, container_or_resource, input_or_schema, disk_or_storage, missing_dependency, other_error. Use the knowledge-base category names when answering.
+INTERPRETATION / LIMITATIONS
+- First-match-wins causes misclassification (e.g. shuffle FileNotFoundException -> input_or_schema; Python TypeError -> serialization_or_data_format; "timeout"/"failed" patterns very broad).
+- Stack-frame lines are counted as separate matches (CHUNK 03).
+- No application/time dimension is stored, so "which apps failed" cannot be computed from counts alone.
+- Only 3 sources per signature are stored.
+ACTION (improvements to the script)
+- Extract application id, container id, timestamp into a CSV (one row per match) so counts can be grouped by app and day.
+- Collapse "Caused by"/"at ..." frames into their parent exception; normalise IPs/ports/UUIDs/numbers before counting.
+- Add rules before generic: yarn_vmem_kill, exit_code, python_user_error, log4j_config.
+- Parse the final "Final app status" per app to separate failed and successful apps.
+- Replace hard-coded rg.exe with a path check (shutil.which) for portability.
+- Example lookup command: rg -n "Container killed by YARN" application_1485248649253_0034 --glob "*.log"
+
+### CHUNK 25 | RECOMMENDED CONFIGURATION CHECKLIST
+Keywords: spark config, yarn config, tuning, fixes, parameters
+ACTION (apply to the issue named; values are starting points, not measured optima)
+- Memory kills (CHUNK 13): spark.yarn.executor.memoryOverhead 2048-4096; yarn.nodemanager.vmem-check-enabled=false or vmem-pmem-ratio 4+; fewer cores per executor.
+- Timeouts (CHUNK 09/10): spark.network.timeout 300s; spark.executor.heartbeatInterval 20s (must be less than network timeout); fix driver GC first.
+- Shuffle fetch (CHUNK 08): spark.shuffle.io.maxRetries 6-10, spark.shuffle.io.retryWait 10-15s, enable spark.shuffle.service.enabled=true with YARN aux-service.
+- Task size (CHUNK 15): broadcast large objects.
+- Executor failures (CHUNK 12): spark.yarn.max.executor.failures higher only after fixing the cause.
+- Python (CHUNK 17): set PYSPARK_PYTHON consistently on all nodes; validate None values.
+- Logging (CHUNK 18): correct log4j file path/permissions.
+- Auth (CHUNK 18): NTP sync, check NM logs.
+
+### CHUNK 26 | FAQ (question -> short answer)
+Keywords: Q&A, frequently asked questions, common queries
+Q: What is the most common error? A: By lines, "Driver disassociated! Shutting down" (2911), mostly shutdown noise; by real impact, YARN virtual-memory kills (apps 0034-0036) and executor loss leading to shuffle fetch failures.
+Q: Why so many shuffle fetch errors? A: Executors holding shuffle blocks died (memory kill, heartbeat removal); fetchers get Connection refused and retry 3 times at 5 s (CHUNK 08, 13).
+Q: Is "Container killed by YARN ... 46.2 GB virtual memory" a heap OOM? A: No. It is a virtual-memory limit (CHUNK 13).
+Q: Does the memoryOverhead hint fix it? A: May help but vmem settings on the NodeManager are the usual fix.
+Q: What does exit code 52 / 11 / 143 mean? A: 52 executor OOM, 11 too many executor failures, 143 SIGTERM (CHUNK 12).
+Q: Are the shuffle_*.data FileNotFoundException lines input-data problems? A: No, they are lost shuffle files (CHUNK 11).
+Q: Why "Futures timed out after [120 seconds]"? A: Default spark.network.timeout of 120 s hit, often because the driver or peer is unresponsive (CHUNK 09).
+Q: What is "Unauthorized request to start container"? A: NodeManager rejected container launch, check tokens/clock (CHUNK 18).
+Q: Which app is worst for network errors? A: 1474351042505_2578 (slave-08) and 1485248649253_0034/0035/0002.
+Q: Is NameError 'self' a Spark bug? A: No, it is user code (CHUNK 17).
+Q: What does "Stage N contains a task of very large size" mean? A: Closure too big, use broadcast (CHUNK 15).
+Q: Which job script is involved in resubmitted stages? A: pnmf4.py line 371 reduceByKey (CHUNK 16).
+Q: Is the app failed if I see driver disconnected? A: Not necessarily, check Final app status (CHUNK 12).
+Q: Does the CSV source_files=1 mean one log file? A: No, it refers to the one knowledge-base file (CHUNK 02).
+
+### CHUNK 27 | GLOSSARY
+Keywords: definitions, terms
+- Driver: process running the Spark application main program (YARN container _000001 in cluster mode).
+- Executor: JVM worker process that runs tasks and stores shuffle blocks.
+- ApplicationMaster (AM): YARN process that negotiates containers for the app.
+- Shuffle: redistribution of data between stages (e.g. reduceByKey); stored as shuffle_<id>_<map>_<reduce>.data/.index.
+- FetchFailed: a reducer could not fetch a map output; triggers map-stage resubmission.
+- NodeManager (NM): YARN per-node agent that launches/kills containers and enforces memory limits.
+- vmem / pmem: virtual / physical memory limits enforced by NM.
+- Signature: log line normalised by replacing IPs/numbers with <IP>/<NUM>.
+- SIGTERM (signal 15, exit 143): polite termination request.
+################################################################################
+END OF KNOWLEDGE BASE
+################################################################################
