@@ -45,6 +45,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from logpulse import config as C
+from logpulse.ttl import ttl_expr
 from logpulse.detect.silence import GRACE_MIN
 from logpulse.findings import failed_attempts
 
@@ -479,6 +480,7 @@ def main() -> None:
     ).with_columns(
         pl.when(risk >= HIGH).then(pl.lit("High")).when(risk >= MEDIUM).then(pl.lit("Medium"))
         .otherwise(pl.lit("Low")).alias("tier"),
+        ttl_expr(),  # rough minutes to failure, only when risk10 >= Medium
     )
     pred.write_parquet(out / "predictions.parquet")
 

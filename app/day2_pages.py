@@ -520,8 +520,8 @@ def advisor_chat() -> None:
 
     chat = st.session_state.setdefault("d2_chat", [])
     with st.container(key="card-d2-advisor"):
-        card_head("Advisor", f"Claude Opus 5.5 answers with tools over the read-only blackboard (SQL, incidents, "
-                  "risk, raw evidence). Without API credentials it answers from rules; cached answers are reused.")
+        card_head("Advisor", "Groq or Gemini answers from retrieved incident data, risk and knowledge-base text; "
+                  "Claude is the next fallback, then rules. Cached answers are reused.")
         cols = st.columns(len(A.DEMO_QUESTIONS))
         asked = None
         for n, (c, q) in enumerate(zip(cols, A.DEMO_QUESTIONS)):
@@ -549,11 +549,13 @@ def advisor_chat() -> None:
 
 def _source_text(m: dict) -> str:
     s = m["source"]
+    if s.startswith(("groq:", "gemini:")):
+        return f"{s} · {m['seconds']} s · grounded in retrieved incident data"
     if s == "claude":
-        return f"Claude Opus 5.5 · {m['seconds']} s · grounded in tool calls"
+        return f"Claude · {m['seconds']} s · grounded in tool calls"
     if s.startswith("cache"):
-        return f"Cached Claude answer {s.removeprefix('cache ')}"
-    return "Rules fallback (no Claude call)"
+        return f"Cached answer {s.removeprefix('cache ')}"
+    return "Rules fallback (no LLM call)"
 
 
 # ---------------------------------------------------------------- page: reports
@@ -617,7 +619,7 @@ def agent_workflow() -> None:
         app = c1.selectbox("Application", apps.to_list(), format_func=short, key="ag_app")
         go_ = c2.button("Run the agents", icon=":material/play_arrow:", width="stretch", key="ag_run")
     if go_ or st.session_state.get("ag_last") == app:
-        answer, bus = run_agents(f"Why did {app} fail?", Store.load(), save=False)
+        answer, bus = run_agents(f"Why did {app} fail?", Store.load(), save=False, use_llm=True)
         st.session_state["ag_last"] = app
     else:
         st.info("Pick an application and run the agents: the supervisor routes the question, the agents post "

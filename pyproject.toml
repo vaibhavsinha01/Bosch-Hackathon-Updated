@@ -16,6 +16,7 @@ dependencies = [
     "networkx>=3.6.1",
     "anthropic>=2.17.0",
     "pyyaml>=6.0.4",
+    "langgraph>=1.2.25",
 ]
 
 [dependency-groups]

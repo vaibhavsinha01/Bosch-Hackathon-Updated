@@ -210,5 +210,6 @@ def test_fallback_answer_without_credentials(advisor, monkeypatch):
     for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_BASE_URL"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", "/nonexistent")  # no `ant auth login` profile either
+    monkeypatch.setenv("LLM_ORDER", "none")  # and no Groq/Gemini either
     r = advisor.ask("Which applications are at high risk?", use_cache=False)
     assert r["source"] == "rules" and "Highest-risk" in r["answer"]
